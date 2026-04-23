@@ -1,227 +1,181 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import torch.optim as optim
 import torchvision
 import torchvision.transforms as transforms
-import math
 import matplotlib.pyplot as plt
 import numpy as np
+from torch.utils.data import DataLoader
 
-# Part 1: The "Prunable" Linear Layer
 class PrunableLinear(nn.Module):
-    def __init__(self, in_features, out_features, bias=True):
-        super(PrunableLinear, self).__init__()
+    """
+    Custom linear layer with learnable gate parameters.
+    Each weight has an associated gate_score (logit).
+    sigmoid(gate_score) ∈ (0,1) scales the weight before computation.
+    """
+    def __init__(self, in_features, out_features):
+        super().__init__()
         self.in_features = in_features
         self.out_features = out_features
-        
-        # Standard weights and biases
-        self.weight = nn.Parameter(torch.Tensor(out_features, in_features))
-        if bias:
-            self.bias = nn.Parameter(torch.Tensor(out_features))
-        else:
-            self.register_parameter('bias', None)
-            
-        # Gate scores, registered as parameters so they are updated by optimizer
-        self.gate_scores = nn.Parameter(torch.Tensor(out_features, in_features))
-        
-        self.reset_parameters()
 
-    def reset_parameters(self):
-        # Initialize weights and biases using standard Kaiming init
-        nn.init.kaiming_uniform_(self.weight, a=math.sqrt(5))
-        if self.bias is not None:
-            fan_in = self.in_features
-            bound = 1 / math.sqrt(fan_in) if fan_in > 0 else 0
-            nn.init.uniform_(self.bias, -bound, bound)
-        
-        # Initialize gate scores to be slightly positive 
-        # so initial gates (sigmoid) start > 0.5
-        nn.init.normal_(self.gate_scores, mean=0.5, std=0.1)
+        # Standard weight and bias
+        self.weight = nn.Parameter(
+            torch.empty(out_features, in_features))
+        self.bias = nn.Parameter(torch.zeros(out_features))
 
-    def forward(self, input):
-        # 1. Apply Sigmoid to turn gate_scores into gates between 0 and 1
-        gates = torch.sigmoid(self.gate_scores)
-        
-        # 2. Calculate pruned weights via element-wise multiplication
-        pruned_weights = self.weight * gates
-        
-        # 3. Perform standard linear layer operation
-        return F.linear(input, pruned_weights, self.bias)
+        # Learnable gate logits — same shape as weight
+        # Initialised near 1 so gates start open (~0.73 after sigmoid)
+        self.gate_scores = nn.Parameter(
+            torch.ones(out_features, in_features))
 
-# Define the Neural Network using PrunableLinear layers
-class SelfPruningNet(nn.Module):
-    def __init__(self):
-        super(SelfPruningNet, self).__init__()
-        self.flatten = nn.Flatten()
-        # CIFAR-10 images are 3x32x32 = 3072 input features
-        self.fc1 = PrunableLinear(3072, 256)
-        self.fc2 = PrunableLinear(256, 128)
-        self.fc3 = PrunableLinear(128, 10)
-        
+        # Kaiming init for weights (good for ReLU)
+        nn.init.kaiming_uniform_(self.weight, a=np.sqrt(5))
+
     def forward(self, x):
-        x = self.flatten(x)
+        # Step 1: map logits → gates in (0, 1)
+        gates = torch.sigmoid(self.gate_scores)
+
+        # Step 2: element-wise gating of weights
+        pruned_weights = self.weight * gates
+
+        # Step 3: standard affine transform
+        return F.linear(x, pruned_weights, self.bias)
+
+    def get_gates(self):
+        """Return current gate values. Gradients MUST flow through this for sparsity loss."""
+        return torch.sigmoid(self.gate_scores)
+
+class SelfPruningNet(nn.Module):
+    """
+    3-layer feedforward classifier using PrunableLinear throughout.
+    All weights participate in the sparsity penalty.
+    """
+    def __init__(self):
+        super().__init__()
+        self.fc1 = PrunableLinear(3 * 32 * 32, 512)  # 3072 → 512
+        self.fc2 = PrunableLinear(512, 256)           # 512 → 256
+        self.fc3 = PrunableLinear(256, 10)            # 256 → 10 classes
+
+    def forward(self, x):
+        x = x.view(x.size(0), -1)   # flatten spatial dims
         x = F.relu(self.fc1(x))
         x = F.relu(self.fc2(x))
-        x = self.fc3(x)
-        return x
+        return self.fc3(x)           # raw logits for CrossEntropy
 
-# Part 2: Sparsity Regularization Loss function component
-def calculate_sparsity_loss(model):
-    """
-    Calculates the L1 norm of all gate values across all PrunableLinear layers.
-    Encourages gates to become zero.
-    """
-    sparsity_loss = 0.0
-    for module in model.modules():
-        if isinstance(module, PrunableLinear):
-            # Calculate gates
-            gates = torch.sigmoid(module.gate_scores)
-            # Add L1 norm (sum of absolute values, though gates are already >= 0)
-            sparsity_loss += torch.sum(gates)
-    return sparsity_loss
-
-def get_sparsity_level(model, threshold=1e-2):
-    """
-    Calculates the percentage of weights whose gate value is below the threshold.
-    """
-    total_weights = 0
-    pruned_weights = 0
-    with torch.no_grad():
-        for module in model.modules():
+    def sparsity_loss(self):
+        """
+        L1 penalty = sum of all gate values across every PrunableLinear.
+        Encourages gates to go to zero (sparse network).
+        """
+        total = 0.0
+        for module in self.modules():
             if isinstance(module, PrunableLinear):
-                gates = torch.sigmoid(module.gate_scores)
-                total_weights += gates.numel()
-                pruned_weights += torch.sum(gates < threshold).item()
-                
-    if total_weights == 0:
-        return 0.0
-    return (pruned_weights / total_weights) * 100.0
+                total += module.get_gates().sum()
+        return total
 
-def get_gate_values(model):
-    """
-    Collects all gate values for visualization.
-    """
-    all_gates = []
-    with torch.no_grad():
-        for module in model.modules():
-            if isinstance(module, PrunableLinear):
-                gates = torch.sigmoid(module.gate_scores)
-                all_gates.extend(gates.view(-1).cpu().numpy())
-    return all_gates
-
-# Part 3: Training and Evaluation
-def train_and_evaluate(lmbda, epochs=3):
-    print(f"\n--- Training with Lambda = {lmbda} ---")
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    
-    # Standard CIFAR-10 data loading
+def get_cifar10_loaders(batch_size=128):
     transform = transforms.Compose([
         transforms.ToTensor(),
-        transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5))
+        transforms.Normalize((0.4914, 0.4822, 0.4465),
+                             (0.2023, 0.1994, 0.2010))
     ])
-    
-    try:
-        trainset = torchvision.datasets.CIFAR10(root='./data', train=True,
-                                                download=True, transform=transform)
-        testset = torchvision.datasets.CIFAR10(root='./data', train=False,
-                                               download=True, transform=transform)
-    except Exception as e:
-        print(f"Failed to download CIFAR10: {e}. Using FakeData fallback for demonstration.")
-        from torch.utils.data import TensorDataset
-        train_x = torch.randn(1000, 3, 32, 32)
-        train_y = torch.randint(0, 10, (1000,))
-        trainset = TensorDataset(train_x, train_y)
-        test_x = torch.randn(200, 3, 32, 32)
-        test_y = torch.randint(0, 10, (200,))
-        testset = TensorDataset(test_x, test_y)
+    train_set = torchvision.datasets.CIFAR10(
+        root='./data', train=True, download=True, transform=transform)
+    test_set = torchvision.datasets.CIFAR10(
+        root='./data', train=False, download=True, transform=transform)
+    train_loader = DataLoader(train_set, batch_size=batch_size,
+                             shuffle=True, num_workers=2)
+    test_loader = DataLoader(test_set, batch_size=batch_size,
+                            shuffle=False, num_workers=2)
+    return train_loader, test_loader
 
-    trainloader = torch.utils.data.DataLoader(trainset, batch_size=128,
-                                              shuffle=True, num_workers=0)
-    testloader = torch.utils.data.DataLoader(testset, batch_size=128,
-                                             shuffle=False, num_workers=0)
-    
-    net = SelfPruningNet().to(device)
+def train(model, loader, optimizer, lam, device):
+    model.train()
+    total_loss = 0.0
     criterion = nn.CrossEntropyLoss()
-    optimizer = optim.Adam(net.parameters(), lr=0.001)
-    
-    # Training Loop
-    for epoch in range(epochs):
-        net.train()
-        running_loss = 0.0
-        for i, data in enumerate(trainloader, 0):
-            inputs, labels = data[0].to(device), data[1].to(device)
-            
-            optimizer.zero_grad()
-            
-            outputs = net(inputs)
-            
-            # Standard Classification Loss
-            cls_loss = criterion(outputs, labels)
-            
-            # Sparsity Regularization Loss
-            sparsity_loss = calculate_sparsity_loss(net)
-            
-            # Total Loss
-            loss = cls_loss + lmbda * sparsity_loss
-            
-            loss.backward()
-            optimizer.step()
-            
-            running_loss += loss.item()
-            
-        print(f"Epoch {epoch+1}, Avg Loss: {running_loss / len(trainloader):.4f}")
-        
-    # Evaluation Loop
-    net.eval()
-    correct = 0
-    total = 0
+    for inputs, labels in loader:
+        inputs, labels = inputs.to(device), labels.to(device)
+        optimizer.zero_grad()
+        logits = model(inputs)
+        # --- Composite loss ---
+        cls_loss = criterion(logits, labels)
+        sparse_loss = model.sparsity_loss()
+        loss = cls_loss + lam * sparse_loss
+        loss.backward()
+        optimizer.step()
+        total_loss += loss.item()
+    return total_loss / len(loader)
+
+def evaluate(model, loader, device):
+    model.eval()
+    correct = total = 0
     with torch.no_grad():
-        for data in testloader:
-            inputs, labels = data[0].to(device), data[1].to(device)
-            outputs = net(inputs)
-            _, predicted = torch.max(outputs.data, 1)
-            total += labels.size(0)
-            correct += (predicted == labels).sum().item()
-            
-    accuracy = 100 * correct / total
-    sparsity = get_sparsity_level(net)
-    print(f"Test Accuracy: {accuracy:.2f}% | Sparsity Level: {sparsity:.2f}%")
-    
-    return net, accuracy, sparsity
+        for inputs, labels in loader:
+            inputs, labels = inputs.to(device), labels.to(device)
+            preds = model(inputs).argmax(dim=1)
+            correct += (preds == labels).sum().item()
+            total  += labels.size(0)
+    return correct / total * 100  # percentage
+
+def compute_sparsity(model, threshold=1e-2):
+    """
+    Percentage of weights whose gate < threshold.
+    A high value means the network has pruned itself aggressively.
+    """
+    pruned = total = 0
+    for module in model.modules():
+        if isinstance(module, PrunableLinear):
+            gates = module.get_gates()
+            pruned += (gates < threshold).sum().item()
+            total  += gates.numel()
+    return pruned / total * 100
+
+def plot_gate_distribution(model, lam, save_path=None):
+    all_gates = []
+    for module in model.modules():
+        if isinstance(module, PrunableLinear):
+            all_gates.append(module.get_gates().detach().cpu().numpy().flatten())
+    all_gates = np.concatenate(all_gates)
+
+    plt.figure(figsize=(8, 4))
+    plt.hist(all_gates, bins=100, edgecolor='black', color='steelblue')
+    plt.title(f'Gate Value Distribution (λ={lam})')
+    plt.xlabel('Gate Value')
+    plt.ylabel('Count')
+    plt.tight_layout()
+    if save_path:
+        plt.savefig(save_path, dpi=150)
+    plt.show()
 
 if __name__ == '__main__':
-    # Test different lambda values to show trade-off
-    lambdas = [0.0, 1e-5, 1e-4]
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    print(f'Using device: {device}')
+    train_loader, test_loader = get_cifar10_loaders()
+
+    EPOCHS = 20
+    lambdas = [1e-5, 1e-4, 1e-3]   # low, medium, high
     results = []
-    best_net = None
-    best_sparsity = -1
-    
-    for lmbda in lambdas:
-        # Train for 5 epochs to demonstrate effect reasonably fast
-        net, acc, sparsity = train_and_evaluate(lmbda, epochs=5)
-        results.append({'lambda': lmbda, 'accuracy': acc, 'sparsity': sparsity})
-        
-        # We define the best model as the one with decent sparsity and accuracy. 
-        # Here we just take the one with lambda > 0 that achieves some pruning.
-        if lmbda > 0 and sparsity > best_sparsity:
-            best_sparsity = sparsity
-            best_net = net
-            
-    print("\n--- Summary of Results ---")
-    print("Lambda\tTest Accuracy\tSparsity Level (%)")
-    for res in results:
-        print(f"{res['lambda']}\t{res['accuracy']:.2f}%\t\t{res['sparsity']:.2f}%")
-        
-    # Plotting gate distribution for the best model
-    if best_net is not None:
-        gates = get_gate_values(best_net)
-        plt.figure(figsize=(8, 6))
-        plt.hist(gates, bins=50, alpha=0.75, color='blue')
-        plt.title(f'Distribution of Gate Values (Lambda = {results[-1]["lambda"]})')
-        plt.xlabel('Gate Value (0 to 1)')
-        plt.ylabel('Frequency')
-        plt.yscale('log') # Log scale helps see both the spike at 0 and the rest
-        plt.grid(True, alpha=0.3)
-        plt.savefig('gate_distribution.png')
-        print("Saved gate distribution plot to 'gate_distribution.png'")
+
+    for lam in lambdas:
+        print(f'\n=== Training with λ = {lam} ===')
+        model = SelfPruningNet().to(device)
+        optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+
+        for epoch in range(1, EPOCHS + 1):
+            loss = train(model, train_loader, optimizer, lam, device)
+            if epoch % 5 == 0:
+                acc = evaluate(model, test_loader, device)
+                sp  = compute_sparsity(model)
+                print(f'  Epoch {epoch:2d} | Loss {loss:.4f} | Acc {acc:.2f}% | Sparsity {sp:.2f}%')
+
+        final_acc  = evaluate(model, test_loader, device)
+        final_sp   = compute_sparsity(model)
+        results.append((lam, final_acc, final_sp))
+        print(f'  FINAL → Accuracy: {final_acc:.2f}%, Sparsity: {final_sp:.2f}%')
+        plot_gate_distribution(model, lam, save_path=f'gates_lambda_{lam}.png')
+
+    # Summary table
+    print('\n========== RESULTS ==========')
+    print(f'{"Lambda":>10} {"Test Acc (%)":>15} {"Sparsity (%)":>15}')
+    for lam, acc, sp in results:
+        print(f'{lam:>10.1e} {acc:>15.2f} {sp:>15.2f}')
