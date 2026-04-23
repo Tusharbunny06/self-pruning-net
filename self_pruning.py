@@ -139,7 +139,7 @@ def plot_gate_distribution(model, lam, save_path=None):
 
     plt.figure(figsize=(8, 4))
     plt.hist(all_gates, bins=100, edgecolor='black', color='steelblue')
-    plt.title(f'Gate Value Distribution (λ={lam})')
+    plt.title(f'Gate Value Distribution (lam={lam})')
     plt.xlabel('Gate Value')
     plt.ylabel('Count')
     plt.tight_layout()
@@ -157,7 +157,7 @@ if __name__ == '__main__':
     results = []
 
     for lam in lambdas:
-        print(f'\n=== Training with λ = {lam} ===')
+        print(f'\n=== Training with lam = {lam} ===')
         model = SelfPruningNet().to(device)
         optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
 
@@ -171,7 +171,7 @@ if __name__ == '__main__':
         final_acc  = evaluate(model, test_loader, device)
         final_sp   = compute_sparsity(model)
         results.append((lam, final_acc, final_sp))
-        print(f'  FINAL → Accuracy: {final_acc:.2f}%, Sparsity: {final_sp:.2f}%')
+        print(f'  FINAL -> Accuracy: {final_acc:.2f}%, Sparsity: {final_sp:.2f}%')
         plot_gate_distribution(model, lam, save_path=f'gates_lambda_{lam}.png')
 
     # Summary table
